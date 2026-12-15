@@ -1,0 +1,12 @@
+{
+  "name": "lineone",
+  "version": "0.1.0",
+  "description": "A tiny local writing coach that never writes for you.",
+  "license": "MIT",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  }
+}
