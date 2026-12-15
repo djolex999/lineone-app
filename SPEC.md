@@ -1,0 +1,65 @@
+# lineone app: spec
+
+A tiny local web app. A writing coach that never writes for you: you write in a plain text box, the coach only asks questions. The program never puts model text into the draft, so the refusal is built into the program, not requested of the model.
+
+## Constraints
+
+- Node 22, CommonJS, no dependencies (no npm install). Native `http`, `fs`, `fetch`.
+- Listens on 127.0.0.1 only, port `PORT` or 3737. Request body max 200 KB, JSON only.
+- Data dir: `LINEONE_HOME` or `~/.lineone`. Contains `drafts/` and `ledger.md`. Plain markdown, created on demand.
+- Claude access: `ANTHROPIC_API_KEY` (env), `ANTHROPIC_BASE_URL` (default `https://api.anthropic.com`), `LINEONE_MODEL` (default `claude-sonnet-5-5`). `POST {base}/v1/messages`, headers `x-api-key`, `anthropic-version: 2023-06-01`, `content-type: application/json`, body `{model, max_tokens: 300, system, messages}`. The reply text is `content[0].text`.
+- The server starts without a key. Only the two coach endpoints need it; without it they return 400 `{"error":"Set ANTHROPIC_API_KEY and restart."}`.
+- Never log the key. Never read or write outside the data dir. The draft file path comes from the server, never from the client.
+- English UI only in v0.
+
+## Files
+
+- `server.js`: server plus exports.
+- `public/index.html`: the whole UI, one file, inline CSS and JS, no framework.
+- `test.js`: `node --test`.
+- `package.json`: scripts `start` (`node server.js`) and `test` (`node --test`), license MIT, no dependencies.
+- `README.md`: what it is, `ANTHROPIC_API_KEY=... node server.js`, open http://127.0.0.1:3737, the one rule, where data lives, cost note (each coach question is one API call), license.
+
+## server.js
+
+`module.exports = { quoteOk, ledgerRow, slugFor }`. Only call `listen` when `require.main === module`.
+
+`quoteOk(reply, draft) -> boolean`. True only if all hold: `reply.trim()` has no newline; it ends with `?`; it does not match (case-insensitive) `you could say`, `try:`, `better version`, `how about`; it contains at least one segment between straight double quotes `"..."` whose text, whitespace collapsed to single spaces, has at least 3 words and appears as a substring of `draft` with whitespace also collapsed.
+
+`ledgerRow(date, title, who, first, asked, useful) -> string`: `| date | title | who | first | asked | useful |` where `useful` is a number array joined by commas with no spaces, or `-` when empty. Replace `|` and newlines in `title` with a space.
+
+`slugFor(firstLine) -> string`: lowercase, runs of non `[a-z0-9]` become `-`, trimmed of `-`, max 40 characters, `untitled` if empty.
+
+Routes (all JSON, errors are `{error: string}` with a 4xx/5xx status):
+
+- `GET /` serves `public/index.html`. Nothing else is served.
+- `POST /api/start {first}`: `first` non-empty string. Creates `drafts/YYYY-MM-DD-<slug>.md` (append `-2`, `-3` if it exists, never overwrite) whose content is exactly `first` plus a newline. Remembers it as the current draft in memory. Returns `{text}` (the file content).
+- `POST /api/draft {text}`: overwrites the current draft file with `text`. 400 if there is no current draft.
+- `POST /api/question {previous: string[]}`: reads the current draft file, asks the model (system prompt A below; user message is the draft, plus a line `Questions already asked, do not repeat: ...` when `previous` is non-empty, and the line `The draft is only one line so far. Ask what happened next.` when it has a single non-blank line). Up to 2 attempts; the first reply that passes `quoteOk` against the draft is returned as `{q}`. If neither passes: 502 `{error:"The coach reply was rejected. Try again."}`. Upstream API errors: 502 with a short message, never the key.
+- `POST /api/compare {short}`: asks the model (system prompt B) with a user message `DRAFT:\n<draft>\n\nSHORT VERSION:\n<short>`. Returns `{note}`: empty string if the reply, trimmed, is `OK`, else the reply.
+- `POST /api/save {title, who, useful, asked, first}`: `who` in `me|assisted|AI-written`, `first` in `yes|no`, `useful` array of integers in `1..asked`. Appends `ledgerRow(today, ...)` to `ledger.md`, creating it with this header first if missing: `| date | title | who | first sentence in session 1 | questions asked | useful |` and `| --- | --- | --- | --- | --- | --- |`. Returns `{ok:true}`. Clears the current draft.
+
+System prompt A (verbatim):
+
+> You are a writing coach. The person wrote the draft in the user message. You never write, rewrite, polish or suggest wording, and you never give advice. Reply with exactly one question on one line. It must quote at least three consecutive words of the draft in straight double quotes, exactly as written, and end with a question mark. Choose one issue: a claim that goes further than what the draft shows, a buried main point, or a vague word. Ask something the person can answer by checking the facts. Reply in the language of the draft. No praise, no preamble.
+
+System prompt B (verbatim):
+
+> You compare a draft with the short version its author wrote from memory. If the short version contradicts the draft, reply in one or two plain lines that quote the author's own words from both, exactly as written, with no correction and no suggested wording. If it does not contradict the draft, reply with exactly: OK
+
+## public/index.html
+
+One screen at a time, centered column, max width 680px (the draft screen up to 1000px with the coach card at the right, wrapping under the text box on narrow screens). Dark mode only. Palette: page `#1B1A18`, text `#ECE7DC`, input `#24221F`, border `#3A3731`, muted `#A39D90`, card `#2A2824`, accent `#8CCDB2` with dark text `#10201A`, quote highlight background `#5A4B1E` text `#F6E7B0`. Headings and the textareas use a serif stack (`'Source Serif 4', Georgia, serif`), the rest `Inter, system-ui, sans-serif`; no web font downloads. Text boxes: focus border becomes accent with a soft glow. Buttons at least 48px high; real `<button>`, `<label>` (visually hidden is fine) and `<textarea>`; visible focus outlines; no emoji, no score, no streak.
+
+Screens and exact strings:
+
+1. First. Label `Q1`. Heading starts as `What happened, in one sentence, like you'd tell a friend?`. Textarea (3 rows). Primary button `Start writing` (ignore when empty). Quiet text button `Nothing comes`, which swaps the heading to `Say it badly.` and the button text to `Still nothing`; a second click swaps the heading to `What surprised you?`; further clicks do nothing. Helper line `Bad is fine. This becomes line 1 of your draft.` Count the nudge clicks. On submit call `/api/start`.
+2. Second. Shows the first line above a divider. Label `Q2`, heading `What's the one thing you'd want a reader to remember?`, textarea (2 rows), button `Open my draft`. The answer is not sent anywhere.
+3. Draft. Large textarea (min height 400px) holding the server text. Autosave to `/api/draft` 600 ms after typing stops; show `Saved` top right after a success. Right card, before any question: `I'm quiet while you write. Tell me when you're done.` Button `I'm done` (after the first question it reads `Done editing`). Clicking it first flushes the save, then calls `/api/question` with the questions asked so far, and shows the card: label `Q3` (then `Q4`, `Q5`), the question with the quoted words highlighted, and the line `Edit the draft yourself. I won't suggest wording.` After the third question the next click goes to screen 4. While waiting, disable the button. An error shows in the card in plain words and re-enables the button.
+4. Exit check. The draft is hidden. Heading `Write the short version of this post, 2 or 3 sentences, from memory.`, textarea (4 rows), helper `The draft is hidden on purpose.`, button `Done`. Calls `/api/compare`.
+5. Close. If the compare note is non-empty, show it first as plain text. Then `Title` (input, required), `Who wrote this?` with single-select pill buttons `me`, `assisted`, `AI-written` (required), `Which questions helped?` with toggle pills `Q1`.. up to the number asked, helper `Pick none if none did.`, button `Save`. `first` is `yes` if no nudge was clicked, else `no`; `asked` counts Q1, Q2 and each coach question.
+6. Saved. Heading `Saved.`, line `No score. See you next time.`, quiet button `Start another` (resets everything to screen 1).
+
+## Not in scope
+
+Serbian UI, accounts, a database, resuming after a page reload, a habits profile, packaging as a desktop app.
