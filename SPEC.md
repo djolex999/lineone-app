@@ -63,3 +63,22 @@ Screens and exact strings:
 ## Not in scope
 
 Serbian UI, accounts, a database, resuming after a page reload, a habits profile, packaging as a desktop app.
+
+## v0.2 changes (hardening, from the review)
+
+Server (`server.js`, `test.js`):
+
+1. `quoteOk` normalizes before checking, for both `reply` and `draft`: Unicode NFC; the quote characters `„ “ ” ‟ « »` and the typographic `‘ ’` pairs used as quotes become a straight `"` (leave apostrophes inside words alone: only convert `„ “ ” ‟ « »`). After normalizing, strip trailing `"` characters from the reply before the `?` check, so `...?"` passes. The containment check is case-insensitive (`toLocaleLowerCase`). Everything else in `quoteOk` stays as specified. The banned phrases list also gets these (matched case-insensitive on the normalized reply): `mogao bi da`, `mogla bi da`, `možeš reći`, `mozes reci`, `pokušaj:`, `pokusaj:`, `bolja verzija`, `što kažeš na`, `sto kazes na`.
+2. `slugFor` transliterates before slugging: NFD-decompose and drop combining marks (so š→s, č→c, ć→c, ž→z), map `đ`/`Đ` to `dj`, and map Serbian Cyrillic to Latin with this table: а a, б b, в v, г g, д d, ђ dj, е e, ж z, з z, и i, ј j, к k, л l, љ lj, м m, н n, њ nj, о o, п p, р r, с s, т t, ћ c, у u, ф f, х h, ц c, ч c, џ dz, ш s (upper case maps the same). So "Šta se desilo" gives `sta-se-desilo` and "Шта се десило" gives `sta-se-desilo`.
+3. `callModel` times out: `AbortSignal.timeout(ms)` with `ms` from `LINEONE_TIMEOUT_MS` (default 20000). On timeout: 504 `The coach took too long. Keep writing and try again.` Upstream status 429 or 529: 503 `The coach is busy. Keep writing and try again in a minute.` Any other non-ok status: 502 as today. A non-JSON body, or JSON without `content[0].text`, stays 502. No error message, response body or log line may ever contain the API key.
+4. `handleQuestion`'s user message wraps the draft: `<draft>\n<draft text>\n</draft>`, followed by the extra lines (already-asked questions, one-line note) after the closing tag. `quoteOk` still checks against the raw draft text. `handleCompare` keeps its format.
+
+`test.js` (all in `node:test`, no dependencies): keep the 12 existing tests and add:
+
+- `quoteOk` table: Serbian „...“ quotes pass; English “...” pass; reply ending `?"` passes; quote text differing from the draft only by case passes; decomposed (NFD) diacritics in the reply against a composed draft pass; a quote with 2 words fails; a Serbian banned phrase fails; a quote that is not in the draft fails.
+- `slugFor`: the Latin and Cyrillic examples above, plus `đurađ` gives `djurad`.
+- Route tests. A helper starts `node server.js` as a child process with a temp `LINEONE_HOME` (from `fs.mkdtempSync`), a free `PORT` (pick a random one in 40000-49999 and wait for the `listening` line on stdout), `ANTHROPIC_API_KEY=sk-test-SECRET`, `LINEONE_TIMEOUT_MS=300`, and `ANTHROPIC_BASE_URL` pointing at a stub `http.createServer` inside the test (listen on port 0, read the port from `server.address()`); the stub counts calls and replies according to a mode the test sets. Always kill the child and close the stub in an `after` hook. Cover: a second `/api/start` with the same first line makes a `-2` file; `/api/draft` before `/api/start` returns 400; two saves write the ledger header once; `useful` out of range returns 400; `/api/question` retry (stub bad once then good gives 200 and exactly 2 stub calls; bad twice gives 502 `The coach reply was rejected. Try again.` and exactly 2 stub calls); upstream 429 and 529 give 503 with the busy message; a non-JSON upstream body gives 502; upstream JSON with empty `content` gives 502; a hanging upstream gives 504 within 2 seconds; the string `sk-test-SECRET` never appears in any response body or in the child's stderr; a 150 KB draft passes `/api/draft` and `/api/question`; a 210 KB body gets 413; `/api/compare` with stub reply `OK` gives `{note: ""}`.
+
+UI (`public/index.html`):
+
+5. Keyboard: Cmd+Enter or Ctrl+Enter inside a textarea or the title input clicks that screen's primary button (Start writing, Open my draft, I'm done / Done editing, Done, Save). Each time a screen is shown, focus its main field (first box, second box, the draft box with the cursor at the end, the short-version box, the title input). While waiting for the coach, show `Thinking...` in the coach card (the button stays disabled) and replace it with the question or the error.
