@@ -22,7 +22,21 @@ const LEDGER_HEADER =
   '| date | title | who | first sentence in session 1 | questions asked | useful |\n' +
   '| --- | --- | --- | --- | --- | --- |\n';
 
-const BANNED_PHRASES = ['you could say', 'try:', 'better version', 'how about'];
+const BANNED_PHRASES = [
+  'you could say',
+  'try:',
+  'better version',
+  'how about',
+  'mogao bi da',
+  'mogla bi da',
+  'možeš reći',
+  'mozes reci',
+  'pokušaj:',
+  'pokusaj:',
+  'bolja verzija',
+  'što kažeš na',
+  'sto kazes na',
+];
 const ALLOWED_WHO = new Set(['me', 'assisted', 'AI-written']);
 const ALLOWED_FIRST = new Set(['yes', 'no']);
 
@@ -39,27 +53,37 @@ function collapse(text) {
   return String(text).replace(/\s+/g, ' ').trim();
 }
 
+function normalizeText(text) {
+  return String(text)
+    .normalize('NFC')
+    .replace(/[„“”‟«»]/g, '"')
+    .replace(/(?<!\p{L})[‘’]|[‘’](?!\p{L})/gu, '"');
+}
+
 function quoteOk(reply, draft) {
   if (typeof reply !== 'string' || typeof draft !== 'string') return false;
 
-  const trimmed = reply.trim();
+  const normalizedReply = normalizeText(reply);
+  const normalizedDraft = normalizeText(draft);
+
+  const trimmed = normalizedReply.trim();
   if (trimmed === '') return false;
   if (/[\r\n]/.test(trimmed)) return false;
-  if (!trimmed.endsWith('?')) return false;
+  if (!trimmed.replace(/"+$/, '').endsWith('?')) return false;
 
-  const lower = trimmed.toLowerCase();
+  const lower = trimmed.toLocaleLowerCase();
   for (const phrase of BANNED_PHRASES) {
     if (lower.includes(phrase)) return false;
   }
 
-  const collapsedDraft = collapse(draft);
+  const collapsedDraft = collapse(normalizedDraft).toLocaleLowerCase();
   const quoteRe = /"([^"]*)"/g;
   let match;
   while ((match = quoteRe.exec(trimmed)) !== null) {
     const quoted = collapse(match[1]);
     if (quoted === '') continue;
     if (quoted.split(' ').length < 3) continue;
-    if (collapsedDraft.includes(quoted)) return true;
+    if (collapsedDraft.includes(quoted.toLocaleLowerCase())) return true;
   }
   return false;
 }
@@ -73,8 +97,65 @@ function ledgerRow(date, title, who, first, asked, useful) {
   return `| ${date} | ${safeTitle} | ${who} | ${first} | ${asked} | ${usefulText} |`;
 }
 
+const CYRILLIC_TO_LATIN = (() => {
+  const pairs = [
+    ['а', 'a'],
+    ['б', 'b'],
+    ['в', 'v'],
+    ['г', 'g'],
+    ['д', 'd'],
+    ['ђ', 'dj'],
+    ['е', 'e'],
+    ['ж', 'z'],
+    ['з', 'z'],
+    ['и', 'i'],
+    ['ј', 'j'],
+    ['к', 'k'],
+    ['л', 'l'],
+    ['љ', 'lj'],
+    ['м', 'm'],
+    ['н', 'n'],
+    ['њ', 'nj'],
+    ['о', 'o'],
+    ['п', 'p'],
+    ['р', 'r'],
+    ['с', 's'],
+    ['т', 't'],
+    ['ћ', 'c'],
+    ['у', 'u'],
+    ['ф', 'f'],
+    ['х', 'h'],
+    ['ц', 'c'],
+    ['ч', 'c'],
+    ['џ', 'dz'],
+    ['ш', 's'],
+  ];
+  const map = Object.create(null);
+  for (const [cyrillic, latin] of pairs) {
+    map[cyrillic] = latin;
+    map[cyrillic.toUpperCase()] = latin;
+  }
+  return map;
+})();
+
+function transliterate(text) {
+  let out = '';
+  for (const ch of String(text == null ? '' : text)) {
+    if (CYRILLIC_TO_LATIN[ch] !== undefined) {
+      out += CYRILLIC_TO_LATIN[ch];
+    } else if (ch === 'đ' || ch === 'Đ') {
+      out += 'dj';
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
 function slugFor(firstLine) {
-  const slug = String(firstLine == null ? '' : firstLine)
+  const slug = transliterate(firstLine)
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
@@ -188,6 +269,20 @@ function readJson(req) {
   });
 }
 
+function modelTimeoutMs() {
+  const raw = process.env.LINEONE_TIMEOUT_MS;
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return 20000;
+}
+
+function isTimeoutError(err, signal) {
+  if (signal && signal.aborted) return true;
+  return Boolean(err && (err.name === 'TimeoutError' || err.name === 'AbortError'));
+}
+
 async function callModel(system, userMessage) {
   const key = process.env.ANTHROPIC_API_KEY;
   if (!key) throw new HttpError(400, 'Set ANTHROPIC_API_KEY and restart.');
@@ -197,6 +292,7 @@ async function callModel(system, userMessage) {
     ''
   );
   const model = process.env.LINEONE_MODEL || 'claude-sonnet-5-5';
+  const signal = AbortSignal.timeout(modelTimeoutMs());
 
   let response;
   try {
@@ -213,8 +309,12 @@ async function callModel(system, userMessage) {
         system,
         messages: [{ role: 'user', content: userMessage }],
       }),
+      signal,
     });
   } catch (err) {
+    if (isTimeoutError(err, signal)) {
+      throw new HttpError(504, 'The coach took too long. Keep writing and try again.');
+    }
     throw new HttpError(502, 'Could not reach the model API.');
   }
 
@@ -222,10 +322,19 @@ async function callModel(system, userMessage) {
   try {
     data = await response.json();
   } catch (err) {
+    if (isTimeoutError(err, signal)) {
+      throw new HttpError(504, 'The coach took too long. Keep writing and try again.');
+    }
     data = null;
   }
 
   if (!response.ok) {
+    if (response.status === 429 || response.status === 529) {
+      throw new HttpError(
+        503,
+        'The coach is busy. Keep writing and try again in a minute.'
+      );
+    }
     throw new HttpError(502, `The model API returned ${response.status}.`);
   }
 
@@ -325,7 +434,7 @@ async function handleQuestion(req, res) {
 
   const draft = await fsp.readFile(currentDraftPath, 'utf8');
 
-  const parts = [draft.trimEnd()];
+  const parts = [`<draft>\n${draft.trimEnd()}\n</draft>`];
   if (previous.length > 0) {
     parts.push(`Questions already asked, do not repeat: ${previous.join(' / ')}`);
   }
