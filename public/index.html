@@ -479,11 +479,39 @@ async function postJson(url, body) {
   return data || {};
 }
 
+function primaryButtonFor(n) {
+  switch (n) {
+    case 1: return startBtn;
+    case 2: return openDraftBtn;
+    case 3: return coachBtn;
+    case 4: return doneBtn;
+    case 5: return saveBtn;
+    default: return null;
+  }
+}
+
+function focusMainField(n) {
+  if (n === 1) {
+    firstInput.focus();
+  } else if (n === 2) {
+    secondInput.focus();
+  } else if (n === 3) {
+    draftInput.focus();
+    const end = draftInput.value.length;
+    draftInput.setSelectionRange(end, end);
+  } else if (n === 4) {
+    shortInput.focus();
+  } else if (n === 5) {
+    titleInput.focus();
+  }
+}
+
 function showScreen(n) {
   screen = n;
   for (let i = 1; i <= 6; i++) {
     document.getElementById('screen-' + i).hidden = i !== n;
   }
+  focusMainField(n);
 }
 
 function setSaved(text) {
@@ -528,6 +556,15 @@ async function flushDraft() {
   } catch (err) {
     throw new Error(errorText(err));
   }
+}
+
+function renderCoachThinking() {
+  coachBody.textContent = '';
+  coachError.textContent = '';
+  const p = document.createElement('p');
+  p.className = 'coach-idle';
+  p.textContent = 'Thinking...';
+  coachBody.appendChild(p);
 }
 
 function renderCoachCard() {
@@ -709,6 +746,7 @@ coachBtn.addEventListener('click', async function () {
       showScreen(4);
       return;
     }
+    renderCoachThinking();
     const data = await postJson('/api/question', { previous: coachQuestions.slice() });
     if (typeof data.q !== 'string' || data.q.trim() === '') {
       throw new Error('The coach reply was rejected. Try again.');
@@ -716,6 +754,7 @@ coachBtn.addEventListener('click', async function () {
     coachQuestions.push(data.q);
     renderCoachCard();
   } catch (err) {
+    renderCoachCard();
     coachError.textContent = errorText(err);
   } finally {
     coachBtn.disabled = false;
@@ -787,7 +826,21 @@ startAnotherBtn.addEventListener('click', function () {
   resetApp();
 });
 
+document.addEventListener('keydown', function (event) {
+  if (event.key !== 'Enter') return;
+  if (!event.metaKey && !event.ctrlKey) return;
+
+  const target = event.target;
+  const inTextarea = target && target.tagName === 'TEXTAREA';
+  if (!inTextarea && target !== titleInput) return;
+
+  event.preventDefault();
+  const btn = primaryButtonFor(screen);
+  if (btn !== null && !btn.disabled) btn.click();
+});
+
 renderCoachCard();
+showScreen(1);
 </script>
 </body>
 </html>
