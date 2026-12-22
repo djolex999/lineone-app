@@ -215,7 +215,8 @@
 
   .draft-top {
     display: flex;
-    justify-content: flex-end;
+    justify-content: space-between;
+    align-items: center;
     min-height: 24px;
     margin-bottom: 8px;
   }
@@ -282,8 +283,46 @@
     font-size: 14px;
   }
 
+  .coach-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
   .coach-card .primary {
     width: 100%;
+  }
+
+  .remember-line {
+    margin: 0 0 10px;
+  }
+
+  .recent-list {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    margin-top: 8px;
+  }
+
+  .recent-list:empty {
+    display: none;
+  }
+
+  .recent-item {
+    padding: 0;
+    text-align: left;
+  }
+
+  .saved-path {
+    margin: 12px 0 0;
+    color: var(--muted);
+    font-size: 14px;
+    word-break: break-all;
+  }
+
+  .saved-path:empty {
+    display: none;
   }
 
   .field {
@@ -325,6 +364,8 @@
       <button id="nothing-btn" type="button" class="quiet">Nothing comes</button>
     </div>
     <p class="helper">Bad is fine. This becomes line 1 of your draft.</p>
+    <p id="recent-label" class="helper" hidden>Or pick one up again:</p>
+    <div id="recent-list" class="recent-list"></div>
     <p id="first-error" class="error"></p>
   </section>
 
@@ -341,17 +382,23 @@
 
   <section id="screen-3" class="screen" hidden>
     <div class="draft-top">
+      <button id="aside-btn" type="button" class="quiet">Set this aside</button>
       <span id="saved-indicator" class="saved" aria-live="polite"></span>
     </div>
     <div class="draft-grid">
       <div>
+        <p id="remember-line" class="helper remember-line" hidden></p>
         <label class="sr-only" for="draft-input">Draft</label>
         <textarea id="draft-input"></textarea>
       </div>
       <aside id="coach-card" class="coach-card" aria-live="polite" aria-atomic="true">
         <div id="coach-body"></div>
         <p id="coach-error" class="error"></p>
-        <button id="coach-btn" type="button" class="primary">I'm done</button>
+        <div class="coach-actions">
+          <button id="coach-btn" type="button" class="primary">I'm done</button>
+          <button id="stuck-btn" type="button" class="quiet">I'm stuck</button>
+          <button id="finish-btn" type="button" class="quiet">Finish without questions</button>
+        </div>
       </aside>
     </div>
   </section>
@@ -363,6 +410,7 @@
     <p class="helper">The draft is hidden on purpose.</p>
     <div class="actions">
       <button id="done-btn" type="button" class="primary">Done</button>
+      <button id="skip-btn" type="button" class="quiet">Skip this</button>
     </div>
     <p id="exit-error" class="error"></p>
   </section>
@@ -395,7 +443,9 @@
   <section id="screen-6" class="screen" hidden>
     <h1>Saved.</h1>
     <p>No score. See you next time.</p>
+    <p id="saved-path" class="saved-path"></p>
     <div class="actions">
+      <button id="copy-btn" type="button" class="primary">Copy the post</button>
       <button id="start-another-btn" type="button" class="quiet">Start another</button>
     </div>
   </section>
@@ -407,30 +457,53 @@
 let screen = 1;
 let nudgesClicked = 0;
 let coachQuestions = [];
+let rounds = 0;
+let remember = '';
 let who = null;
 let useful = new Set();
 
 let savedTimer = null;
 let draftRev = 0;
 let compareNote = '';
+let savedPath = '';
+let savedText = '';
+let busy3 = false;
+let opening = false;
+
+let saveChain = Promise.resolve();
+let stateChain = Promise.resolve();
 
 const FIRST_HEADING = "What happened, in one sentence, like you'd tell a friend?";
+
+const QUOTE_OPENERS = [
+  { open: '"', closes: ['"'] },
+  { open: '„', closes: ['“', '”'] },
+  { open: '“', closes: ['”'] },
+  { open: '«', closes: ['»'] },
+];
 
 const firstHeading = document.getElementById('first-heading');
 const firstInput = document.getElementById('first-input');
 const startBtn = document.getElementById('start-btn');
 const nothingBtn = document.getElementById('nothing-btn');
 const firstError = document.getElementById('first-error');
+const recentLabel = document.getElementById('recent-label');
+const recentList = document.getElementById('recent-list');
 const firstLineEl = document.getElementById('first-line');
 const secondInput = document.getElementById('second-input');
 const openDraftBtn = document.getElementById('open-draft-btn');
+const asideBtn = document.getElementById('aside-btn');
 const draftInput = document.getElementById('draft-input');
+const rememberLine = document.getElementById('remember-line');
 const savedIndicator = document.getElementById('saved-indicator');
 const coachBody = document.getElementById('coach-body');
 const coachError = document.getElementById('coach-error');
 const coachBtn = document.getElementById('coach-btn');
+const stuckBtn = document.getElementById('stuck-btn');
+const finishBtn = document.getElementById('finish-btn');
 const shortInput = document.getElementById('short-input');
 const doneBtn = document.getElementById('done-btn');
+const skipBtn = document.getElementById('skip-btn');
 const exitError = document.getElementById('exit-error');
 const compareNoteEl = document.getElementById('compare-note');
 const saveForm = document.getElementById('save-form');
@@ -439,9 +512,9 @@ const whoButtons = Array.from(document.querySelectorAll('[data-who]'));
 const usefulPills = document.getElementById('useful-pills');
 const saveError = document.getElementById('save-error');
 const saveBtn = document.getElementById('save-btn');
+const savedPathEl = document.getElementById('saved-path');
+const copyBtn = document.getElementById('copy-btn');
 const startAnotherBtn = document.getElementById('start-another-btn');
-
-let saveChain = Promise.resolve();
 
 function errorText(err) {
   return err && typeof err.message === 'string' && err.message
@@ -449,18 +522,7 @@ function errorText(err) {
     : 'Something went wrong. Try again.';
 }
 
-async function postJson(url, body) {
-  let response;
-  try {
-    response = await fetch(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-  } catch (err) {
-    throw new Error('Could not reach the server.');
-  }
-
+async function readJson(response) {
   let data = null;
   try {
     data = await response.json();
@@ -477,6 +539,38 @@ async function postJson(url, body) {
   }
 
   return data || {};
+}
+
+async function postJson(url, body) {
+  let response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    throw new Error('Could not reach the server.');
+  }
+  return readJson(response);
+}
+
+async function getJson(url) {
+  let response;
+  try {
+    response = await fetch(url);
+  } catch (err) {
+    throw new Error('Could not reach the server.');
+  }
+  return readJson(response);
+}
+
+function queueState(body) {
+  const run = stateChain.then(function () {
+    return postJson('/api/state', body);
+  });
+  stateChain = run.catch(function () {});
+  return stateChain;
 }
 
 function primaryButtonFor(n) {
@@ -507,11 +601,32 @@ function focusMainField(n) {
 }
 
 function showScreen(n) {
+  const prev = screen;
   screen = n;
   for (let i = 1; i <= 6; i++) {
     document.getElementById('screen-' + i).hidden = i !== n;
   }
   focusMainField(n);
+
+  if (n >= 2 && n <= 5 && n !== prev) {
+    const body = { screen: n };
+    if (prev === 2) {
+      remember = secondInput.value;
+      body.remember = remember;
+      renderRemember();
+    }
+    queueState(body);
+  }
+}
+
+function renderRemember() {
+  if (remember.trim() !== '') {
+    rememberLine.textContent = 'You want a reader to remember: ' + remember;
+    rememberLine.hidden = false;
+  } else {
+    rememberLine.textContent = '';
+    rememberLine.hidden = true;
+  }
 }
 
 function setSaved(text) {
@@ -558,6 +673,63 @@ async function flushDraft() {
   }
 }
 
+function setScreen3Busy(value) {
+  busy3 = value;
+  asideBtn.disabled = value;
+  coachBtn.disabled = value;
+  stuckBtn.disabled = value;
+  finishBtn.disabled = value;
+}
+
+function appendHighlighted(container, text) {
+  let i = 0;
+  let buffer = '';
+
+  function flushBuffer() {
+    if (buffer !== '') {
+      container.appendChild(document.createTextNode(buffer));
+      buffer = '';
+    }
+  }
+
+  while (i < text.length) {
+    let opener = null;
+    for (const candidate of QUOTE_OPENERS) {
+      if (text.startsWith(candidate.open, i)) {
+        opener = candidate;
+        break;
+      }
+    }
+
+    if (opener) {
+      let best = -1;
+      let bestClose = '';
+      for (const close of opener.closes) {
+        const pos = text.indexOf(close, i + opener.open.length);
+        if (pos !== -1 && (best === -1 || pos < best)) {
+          best = pos;
+          bestClose = close;
+        }
+      }
+      if (best !== -1) {
+        flushBuffer();
+        container.appendChild(document.createTextNode(opener.open));
+        const mark = document.createElement('mark');
+        mark.textContent = text.slice(i + opener.open.length, best);
+        container.appendChild(mark);
+        container.appendChild(document.createTextNode(bestClose));
+        i = best + bestClose.length;
+        continue;
+      }
+    }
+
+    buffer += text[i];
+    i += 1;
+  }
+
+  flushBuffer();
+}
+
 function renderCoachThinking() {
   coachBody.textContent = '';
   coachError.textContent = '';
@@ -589,18 +761,7 @@ function renderCoachCard() {
 
   const question = document.createElement('p');
   question.className = 'coach-question';
-  const parts = q.split('"');
-  for (let i = 0; i < parts.length; i++) {
-    if (i % 2 === 1) {
-      if (i > 0) question.appendChild(document.createTextNode('"'));
-      const mark = document.createElement('mark');
-      mark.textContent = parts[i];
-      question.appendChild(mark);
-      if (i < parts.length - 1) question.appendChild(document.createTextNode('"'));
-    } else if (parts[i] !== '') {
-      question.appendChild(document.createTextNode(parts[i]));
-    }
-  }
+  appendHighlighted(question, q);
   coachBody.appendChild(question);
 
   const line = document.createElement('p');
@@ -650,6 +811,112 @@ function renderCloseScreen() {
   }
 }
 
+function renderRecent(recent) {
+  recentList.textContent = '';
+  if (!Array.isArray(recent) || recent.length === 0) {
+    recentLabel.hidden = true;
+    return;
+  }
+
+  let shown = 0;
+  for (const item of recent) {
+    if (!item || typeof item.name !== 'string') continue;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'quiet recent-item';
+    let line = typeof item.firstLine === 'string' ? item.firstLine : '';
+    if (line.length > 60) line = line.slice(0, 60) + '…';
+    btn.textContent = line;
+    btn.addEventListener('click', function () {
+      openRecent(item.name);
+    });
+    recentList.appendChild(btn);
+    shown += 1;
+  }
+
+  recentLabel.hidden = shown === 0;
+}
+
+async function loadRecent() {
+  let data = null;
+  try {
+    data = await getJson('/api/session');
+  } catch (err) {
+    data = null;
+  }
+  renderRecent(data && Array.isArray(data.recent) ? data.recent : []);
+}
+
+async function openRecent(name) {
+  if (opening) return;
+  opening = true;
+  firstError.textContent = '';
+  try {
+    const data = await postJson('/api/open', { name: name });
+    restoreOpen(data);
+  } catch (err) {
+    firstError.textContent = errorText(err);
+  } finally {
+    opening = false;
+  }
+}
+
+function restoreOpen(open) {
+  if (!open || typeof open !== 'object') return;
+
+  const text = typeof open.text === 'string' ? open.text : '';
+  const questions = Array.isArray(open.questions)
+    ? open.questions.filter(function (q) { return typeof q === 'string'; })
+    : [];
+  const target =
+    typeof open.screen === 'number' && open.screen >= 2 && open.screen <= 5
+      ? open.screen
+      : 2;
+
+  draftInput.value = text;
+  draftRev += 1;
+  clearSavedTimer();
+  setSaved('');
+
+  firstLineEl.textContent =
+    typeof open.firstLine === 'string'
+      ? open.firstLine
+      : text.split(/\r?\n/)[0];
+  secondInput.value = '';
+
+  coachQuestions = questions.slice();
+  rounds = typeof open.rounds === 'number' ? open.rounds : 0;
+  remember = typeof open.remember === 'string' ? open.remember : '';
+
+  shortInput.value = '';
+  exitError.textContent = '';
+  doneBtn.disabled = false;
+  skipBtn.disabled = false;
+  compareNote = '';
+  compareNoteEl.textContent = '';
+  compareNoteEl.hidden = true;
+  titleInput.value = '';
+  who = null;
+  useful = new Set();
+  saveError.textContent = '';
+  saveBtn.disabled = false;
+  for (const btn of whoButtons) {
+    btn.setAttribute('aria-pressed', 'false');
+  }
+
+  savedPath = '';
+  savedText = '';
+  savedPathEl.textContent = '';
+  copyBtn.textContent = 'Copy the post';
+  copyBtn.disabled = false;
+
+  setScreen3Busy(false);
+  renderCoachCard();
+  renderRemember();
+  if (target === 5) renderCloseScreen();
+  showScreen(target);
+}
+
 function resetApp() {
   clearSavedTimer();
   draftRev += 1;
@@ -657,15 +924,21 @@ function resetApp() {
   screen = 1;
   nudgesClicked = 0;
   coachQuestions = [];
+  rounds = 0;
+  remember = '';
   who = null;
   useful = new Set();
   compareNote = '';
+  savedPath = '';
+  savedText = '';
+  setScreen3Busy(false);
 
   firstHeading.textContent = FIRST_HEADING;
   nothingBtn.textContent = 'Nothing comes';
   firstInput.value = '';
   firstError.textContent = '';
   startBtn.disabled = false;
+  renderRecent([]);
 
   firstLineEl.textContent = '';
   secondInput.value = '';
@@ -673,11 +946,11 @@ function resetApp() {
   draftInput.value = '';
   setSaved('');
   renderCoachCard();
-  coachBtn.disabled = false;
 
   shortInput.value = '';
   exitError.textContent = '';
   doneBtn.disabled = false;
+  skipBtn.disabled = false;
 
   compareNoteEl.textContent = '';
   compareNoteEl.hidden = true;
@@ -688,6 +961,10 @@ function resetApp() {
   for (const btn of whoButtons) {
     btn.setAttribute('aria-pressed', 'false');
   }
+
+  savedPathEl.textContent = '';
+  copyBtn.textContent = 'Copy the post';
+  copyBtn.disabled = false;
 
   showScreen(1);
 }
@@ -710,15 +987,11 @@ startBtn.addEventListener('click', async function () {
   firstError.textContent = '';
   startBtn.disabled = true;
   try {
-    const data = await postJson('/api/start', { first: first });
-    const text = typeof data.text === 'string' ? data.text : '';
-    firstLineEl.textContent = text.split(/\r?\n/)[0];
-    draftInput.value = text;
-    draftRev += 1;
-    clearSavedTimer();
-    setSaved('');
-    renderCoachCard();
-    showScreen(2);
+    const data = await postJson('/api/start', {
+      first: first,
+      nudged: nudgesClicked > 0,
+    });
+    restoreOpen(data);
   } catch (err) {
     firstError.textContent = errorText(err);
   } finally {
@@ -736,28 +1009,75 @@ draftInput.addEventListener('input', function () {
   scheduleAutosave();
 });
 
-coachBtn.addEventListener('click', async function () {
-  if (coachBtn.disabled) return;
+async function runCoachQuestion(mode) {
+  if (busy3) return;
   coachError.textContent = '';
-  coachBtn.disabled = true;
+  setScreen3Busy(true);
   try {
     await flushDraft();
-    if (coachQuestions.length >= 3) {
+    if (mode === 'done' && rounds >= 3) {
       showScreen(4);
       return;
     }
+    await stateChain;
     renderCoachThinking();
-    const data = await postJson('/api/question', { previous: coachQuestions.slice() });
+    const data = await postJson('/api/question', { mode: mode });
     if (typeof data.q !== 'string' || data.q.trim() === '') {
       throw new Error('The coach reply was rejected. Try again.');
     }
-    coachQuestions.push(data.q);
+    if (Array.isArray(data.questions)) {
+      coachQuestions = data.questions.filter(function (q) {
+        return typeof q === 'string';
+      });
+    } else {
+      coachQuestions = coachQuestions.concat([data.q]);
+    }
+    if (typeof data.rounds === 'number') rounds = data.rounds;
     renderCoachCard();
   } catch (err) {
     renderCoachCard();
     coachError.textContent = errorText(err);
   } finally {
-    coachBtn.disabled = false;
+    setScreen3Busy(false);
+  }
+}
+
+coachBtn.addEventListener('click', function () {
+  runCoachQuestion('done');
+});
+
+stuckBtn.addEventListener('click', function () {
+  runCoachQuestion('stuck');
+});
+
+finishBtn.addEventListener('click', async function () {
+  if (busy3) return;
+  coachError.textContent = '';
+  setScreen3Busy(true);
+  try {
+    await flushDraft();
+    exitError.textContent = '';
+    showScreen(4);
+  } catch (err) {
+    coachError.textContent = errorText(err);
+  } finally {
+    setScreen3Busy(false);
+  }
+});
+
+asideBtn.addEventListener('click', async function () {
+  if (busy3) return;
+  coachError.textContent = '';
+  setScreen3Busy(true);
+  try {
+    await flushDraft();
+    await postJson('/api/aside', {});
+    resetApp();
+    await loadRecent();
+  } catch (err) {
+    coachError.textContent = errorText(err);
+  } finally {
+    setScreen3Busy(false);
   }
 });
 
@@ -765,6 +1085,7 @@ doneBtn.addEventListener('click', async function () {
   if (doneBtn.disabled) return;
   exitError.textContent = '';
   doneBtn.disabled = true;
+  skipBtn.disabled = true;
   try {
     const data = await postJson('/api/compare', { short: shortInput.value });
     compareNote = typeof data.note === 'string' ? data.note : '';
@@ -774,7 +1095,16 @@ doneBtn.addEventListener('click', async function () {
     exitError.textContent = errorText(err);
   } finally {
     doneBtn.disabled = false;
+    skipBtn.disabled = false;
   }
+});
+
+skipBtn.addEventListener('click', function () {
+  if (skipBtn.disabled) return;
+  exitError.textContent = '';
+  compareNote = '';
+  renderCloseScreen();
+  showScreen(5);
 });
 
 for (const btn of whoButtons) {
@@ -802,18 +1132,20 @@ saveForm.addEventListener('submit', async function (event) {
     return;
   }
 
-  const asked = 2 + coachQuestions.length;
   const usefulList = Array.from(useful).sort(function (a, b) { return a - b; });
 
   saveBtn.disabled = true;
   try {
-    await postJson('/api/save', {
+    const data = await postJson('/api/save', {
       title: title,
       who: who,
       useful: usefulList,
-      asked: asked,
-      first: nudgesClicked === 0 ? 'yes' : 'no',
     });
+    savedPath = typeof data.path === 'string' ? data.path : '';
+    savedText = typeof data.text === 'string' ? data.text : '';
+    savedPathEl.textContent = savedPath;
+    copyBtn.textContent = 'Copy the post';
+    copyBtn.disabled = false;
     showScreen(6);
   } catch (err) {
     saveError.textContent = errorText(err);
@@ -822,8 +1154,25 @@ saveForm.addEventListener('submit', async function (event) {
   }
 });
 
+copyBtn.addEventListener('click', async function () {
+  if (copyBtn.disabled) return;
+  copyBtn.disabled = true;
+  try {
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+      throw new Error('Clipboard unavailable.');
+    }
+    await navigator.clipboard.writeText(savedText);
+    copyBtn.textContent = 'Copied';
+  } catch (err) {
+    copyBtn.textContent = 'Could not copy. The file is at the path above.';
+  } finally {
+    copyBtn.disabled = false;
+  }
+});
+
 startAnotherBtn.addEventListener('click', function () {
   resetApp();
+  loadRecent();
 });
 
 document.addEventListener('keydown', function (event) {
@@ -839,8 +1188,26 @@ document.addEventListener('keydown', function (event) {
   if (btn !== null && !btn.disabled) btn.click();
 });
 
-renderCoachCard();
-showScreen(1);
+async function init() {
+  firstInput.focus();
+  let data = null;
+  try {
+    data = await getJson('/api/session');
+  } catch (err) {
+    data = null;
+  }
+
+  if (data && data.open && typeof data.open === 'object') {
+    restoreOpen(data.open);
+    return;
+  }
+
+  renderRecent(data && Array.isArray(data.recent) ? data.recent : []);
+  renderCoachCard();
+  showScreen(1);
+}
+
+init();
 </script>
 </body>
 </html>
