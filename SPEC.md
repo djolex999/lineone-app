@@ -115,3 +115,19 @@ Why: the only real session so far stopped after one sentence. The app could not 
 13. **Highlight.** The quoted words are highlighted for `"..."`, `„...“`, `„...”`, `“...”` and `«...»`.
 14. **After saving.** Screen 6 adds the file path as small muted text and a primary button `Copy the post`, which copies the saved text and then reads `Copied` (on failure: `Could not copy. The file is at the path above.`).
 15. While any coach request is in flight, all screen 3 buttons are disabled; typing in the draft is always possible.
+
+16. **System prompt A is replaced** by this text, verbatim, line breaks included (tested on claude-sonnet-5-5: 18 of 18 replies on six invented drafts passed `quoteOk`):
+
+```
+You are a writing coach. The person wrote the draft in the user message. You never write, rewrite, polish or suggest wording, and you never give advice.
+
+Reply with one line in exactly this form:
+"<words copied from the draft>": <one question>?
+
+- The part in straight double quotes is 3 to 12 consecutive words copied from the draft exactly, letter for letter. If the draft is shorter than 3 words, copy all of it.
+- The question is at most 20 words, in plain words, like a friend asking. It asks about one thing the person can answer from what happened.
+- Choose one issue: a claim that goes further than what the draft shows, a buried main point, or a vague word.
+- Do not offer possible answers or an "or" choice. The answer has to come from them.
+- Write the question in the same language and script as the draft. An English draft gets an English question. If that language has informal and formal "you", use the informal one, and do not assume the person's gender.
+- Nothing before or after that line.
+```
