@@ -82,3 +82,36 @@ Server (`server.js`, `test.js`):
 UI (`public/index.html`):
 
 5. Keyboard: Cmd+Enter or Ctrl+Enter inside a textarea or the title input clicks that screen's primary button (Start writing, Open my draft, I'm done / Done editing, Done, Save). Each time a screen is shown, focus its main field (first box, second box, the draft box with the cursor at the end, the short-version box, the title input). While waiting for the coach, show `Thinking...` in the coach card (the button stays disabled) and replace it with the question or the error.
+
+## v0.3 changes (these override anything above that conflicts)
+
+Why: the only real session so far stopped after one sentence. The app could not read a real model reply, had no way past the draft screen when the coach failed, spent feedback rounds on one-line drafts, and lost everything on reload.
+
+### Server (`server.js`, `test.js`)
+
+1. **Model reply.** The request body is `{model, max_tokens: 4000, output_config: {effort: "low"}, system, messages}`. Current models think first, so the text is the first item of `content` with `type === "text"`, never `content[0]`. `stop_reason: "refusal"` gives 502 `The coach passed on this one. Try again or carry on without it.` No text block gives 502 as today. Default timeout becomes 30000 ms.
+2. **Short lines.** `quoteOk` requires `min(3, number of words in the draft)` quoted words, so a two-word draft can still be asked about. An empty draft never passes.
+3. **Session file.** The in-memory current draft is replaced by `session.json` in the data dir, read on each request, so a reload or restart loses nothing: `{file, screen, remember, questions, rounds, nudged}`. `file` is a basename inside `drafts/`; reject a session whose `file` is not a plain `*.md` basename or does not exist (treat it as no session). A malformed `session.json` counts as no session and never crashes the server. Write `session.json` and draft files atomically (temp file in the same folder, then rename).
+4. **Routes** (POST unless noted; "no open draft" stays 400 `There is no open draft. Start one first.`):
+   - `/api/start {first, nudged}`: as before, `nudged` boolean (default false); creates the session with `screen: 2, remember: "", questions: [], rounds: 0`. Returns the same shape as `open` below.
+   - `GET /api/session` -> `{open, recent}`. `open` is null or `{text, firstLine, screen, remember, questions, rounds}`. `recent` is up to 3 newest drafts by modified time as `{name, firstLine}`, without the open one.
+   - `/api/open {name}`: `name` must equal an entry of the drafts folder listing (404 `That draft is not there.` otherwise). Starts a session on it with `screen: 3`, empty questions, `rounds: 0`, `nudged: false`. Returns `open`.
+   - `/api/state {screen, remember}`: both optional; `screen` an integer 2 to 5, `remember` a string. Updates the session.
+   - `/api/aside`: deletes `session.json` only; the draft file stays.
+   - `/api/question {mode}`: `mode` is `done` or `stuck` (400 otherwise). `previous` is gone, the server uses `questions`. The user message is the `<draft>` block, then `They want a reader to remember: <remember>` when non-empty, then the already-asked line. If `mode` is `stuck` or the draft has one non-blank line, add `They are stuck. Ask one small, concrete question about what happened next, answerable in one sentence.` and do NOT add to `rounds`; otherwise add 1 to `rounds`. An accepted question is appended to `questions` and saved. Returns `{q, questions, rounds}`. `done` with `rounds` already 3 is 400 `Three questions is the limit. Move on.`
+   - `/api/compare {short}`: blank `short` returns `{note: ""}` without calling the model. A reply matching `/^ok[.!]?$/i` returns an empty note. Any other reply is returned only if it quotes at least 3 consecutive words of the draft (same normalizing as `quoteOk`) and has no banned phrase; otherwise the note is empty.
+   - `/api/save {title, who, useful}`: the server computes `asked` as `2 + questions.length` and `first` as `no` when `nudged`, else `yes`. Returns `{path, text}` (absolute draft path and its text), then deletes `session.json`.
+5. **Host check.** Any request whose `Host` header is not `127.0.0.1:<port>` or `localhost:<port>` gets 403 (`<port>` is the port the server listens on).
+6. **Port in use.** On `EADDRINUSE` print `Port <port> is in use. Is lineone already running? Try PORT=3738 node server.js` and exit 1, no stack trace.
+7. **Tests.** Update existing tests to the new contracts and add: a stub reply with a `thinking` block before the `text` block works; the request sent upstream has `max_tokens` 4000 and effort `low`; refusal gives 502; a session survives killing and restarting the server; malformed `session.json` and a session with `file: "../x.md"` give `open: null`; `/api/open` with `../ledger.md` gives 404 and with a real draft works; stuck and one-line questions leave `rounds` at 0; the fourth `done` question is refused; the `remember` text reaches the model; a compare reply without a draft quote gives an empty note; `/api/aside` keeps the draft file; save returns path and text and computes `asked` and `first`; a wrong Host gives 403.
+
+### Page (`public/index.html`)
+
+8. **Resume.** On load call `GET /api/session`. If `open` exists, go straight to its `screen` with text, questions and remember restored (nothing typed on screens 4 and 5 is restored). Otherwise show screen 1; when `recent` is non-empty show, under the helper line, the muted text `Or pick one up again:` and one quiet button per draft with its first line (cut at 60 characters with an ellipsis), which calls `/api/open`. Post `/api/state` whenever the screen changes to 2-5, and `remember` when leaving screen 2.
+9. **The remember line stays visible.** On screen 3, above the draft box, when `remember` is non-empty: muted small text `You want a reader to remember: ` followed by the user's words.
+10. **Stuck.** On screen 3 under the primary button: a quiet button `I'm stuck` (mode `stuck`). The primary button uses mode `done`. After three rounds the primary button moves to screen 4.
+11. **Never a dead end.** On screen 3 a quiet button `Finish without questions` always goes to screen 4 (after flushing the draft). On screen 4 a quiet button `Skip this` goes to screen 5 without calling the model. Both work with no API key.
+12. **Set aside.** Top left on screen 3, a quiet button `Set this aside` flushes the draft, calls `/api/aside` and returns to screen 1 with a fresh `recent` list.
+13. **Highlight.** The quoted words are highlighted for `"..."`, `„...“`, `„...”`, `“...”` and `«...»`.
+14. **After saving.** Screen 6 adds the file path as small muted text and a primary button `Copy the post`, which copies the saved text and then reads `Copied` (on failure: `Could not copy. The file is at the path above.`).
+15. While any coach request is in flight, all screen 3 buttons are disabled; typing in the draft is always possible.
