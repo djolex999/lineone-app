@@ -455,6 +455,7 @@
 'use strict';
 
 let screen = 1;
+let draftName = '';
 let nudgesClicked = 0;
 let coachQuestions = [];
 let rounds = 0;
@@ -474,6 +475,8 @@ let saveChain = Promise.resolve();
 let stateChain = Promise.resolve();
 
 const FIRST_HEADING = "What happened, in one sentence, like you'd tell a friend?";
+const STALE_SESSION_MESSAGE =
+  'Another draft is open now. Copy your text, then reload.';
 
 const QUOTE_OPENERS = [
   { open: '"', closes: ['"'] },
@@ -565,11 +568,28 @@ async function getJson(url) {
   return readJson(response);
 }
 
+function showScreenError(message) {
+  if (screen === 1) {
+    firstError.textContent = message;
+  } else if (screen === 3) {
+    coachError.textContent = message;
+  } else if (screen === 4) {
+    exitError.textContent = message;
+  } else if (screen === 5) {
+    saveError.textContent = message;
+  }
+}
+
 function queueState(body) {
+  const payload = Object.assign({ name: draftName }, body);
   const run = stateChain.then(function () {
-    return postJson('/api/state', body);
+    return postJson('/api/state', payload);
   });
-  stateChain = run.catch(function () {});
+  stateChain = run.catch(function (err) {
+    if (err && err.message === STALE_SESSION_MESSAGE) {
+      showScreenError(err.message);
+    }
+  });
   return stateChain;
 }
 
@@ -641,8 +661,9 @@ function clearSavedTimer() {
 }
 
 function enqueueDraftSave(text) {
+  const name = draftName;
   const run = saveChain.then(function () {
-    return postJson('/api/draft', { text: text });
+    return postJson('/api/draft', { name: name, text: text });
   });
   saveChain = run.catch(function () {});
   return run;
@@ -864,6 +885,7 @@ async function openRecent(name) {
 function restoreOpen(open) {
   if (!open || typeof open !== 'object') return;
 
+  draftName = typeof open.name === 'string' ? open.name : '';
   const text = typeof open.text === 'string' ? open.text : '';
   const questions = Array.isArray(open.questions)
     ? open.questions.filter(function (q) { return typeof q === 'string'; })
@@ -922,6 +944,7 @@ function resetApp() {
   draftRev += 1;
 
   screen = 1;
+  draftName = '';
   nudgesClicked = 0;
   coachQuestions = [];
   rounds = 0;
@@ -1021,7 +1044,10 @@ async function runCoachQuestion(mode) {
     }
     await stateChain;
     renderCoachThinking();
-    const data = await postJson('/api/question', { mode: mode });
+    const data = await postJson('/api/question', {
+      name: draftName,
+      mode: mode,
+    });
     if (typeof data.q !== 'string' || data.q.trim() === '') {
       throw new Error('The coach reply was rejected. Try again.');
     }
@@ -1071,7 +1097,7 @@ asideBtn.addEventListener('click', async function () {
   setScreen3Busy(true);
   try {
     await flushDraft();
-    await postJson('/api/aside', {});
+    await postJson('/api/aside', { name: draftName });
     resetApp();
     await loadRecent();
   } catch (err) {
@@ -1087,7 +1113,10 @@ doneBtn.addEventListener('click', async function () {
   doneBtn.disabled = true;
   skipBtn.disabled = true;
   try {
-    const data = await postJson('/api/compare', { short: shortInput.value });
+    const data = await postJson('/api/compare', {
+      name: draftName,
+      short: shortInput.value,
+    });
     compareNote = typeof data.note === 'string' ? data.note : '';
     renderCloseScreen();
     showScreen(5);
@@ -1137,6 +1166,7 @@ saveForm.addEventListener('submit', async function (event) {
   saveBtn.disabled = true;
   try {
     const data = await postJson('/api/save', {
+      name: draftName,
       title: title,
       who: who,
       useful: usefulList,

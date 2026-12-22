@@ -49,6 +49,8 @@ const BANNED_PHRASES = [
   'sto kazes na',
 ];
 const ALLOWED_WHO = new Set(['me', 'assisted', 'AI-written']);
+const STALE_SESSION_MESSAGE =
+  'Another draft is open now. Copy your text, then reload.';
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -372,6 +374,7 @@ function firstLineOf(text) {
 
 function openFromSession(session, text) {
   return {
+    name: session.file,
     text,
     firstLine: firstLineOf(text),
     screen: session.screen,
@@ -379,6 +382,12 @@ function openFromSession(session, text) {
     questions: session.questions.slice(),
     rounds: session.rounds,
   };
+}
+
+function requireSessionName(session, name) {
+  if (name !== session.file) {
+    throw new HttpError(409, STALE_SESSION_MESSAGE);
+  }
 }
 
 async function listDraftNames() {
@@ -683,6 +692,7 @@ async function handleDraft(req, res) {
   if (!loaded) {
     throw new HttpError(400, 'There is no open draft. Start one first.');
   }
+  requireSessionName(loaded.session, body.name);
   if (typeof body.text !== 'string') {
     throw new HttpError(400, 'Send the draft text.');
   }
@@ -729,6 +739,7 @@ async function handleState(req, res) {
   if (!session) {
     throw new HttpError(400, 'There is no open draft. Start one first.');
   }
+  requireSessionName(session, body.name);
   if (body.screen !== undefined) {
     if (!Number.isInteger(body.screen) || body.screen < 2 || body.screen > 5) {
       throw new HttpError(400, 'screen must be a whole number from 2 to 5.');
@@ -746,7 +757,12 @@ async function handleState(req, res) {
 }
 
 async function handleAside(req, res) {
-  req.resume();
+  const body = await readJson(req);
+  const session = await readSession();
+  if (!session) {
+    throw new HttpError(400, 'There is no open draft. Start one first.');
+  }
+  requireSessionName(session, body.name);
   await deleteSession();
   sendJson(res, 200, { ok: true });
 }
@@ -760,11 +776,12 @@ async function handleQuestion(req, res) {
   if (!loaded) {
     throw new HttpError(400, 'There is no open draft. Start one first.');
   }
+  const { session, text: draft } = loaded;
+  requireSessionName(session, body.name);
   const mode = body.mode;
   if (mode !== 'done' && mode !== 'stuck') {
     throw new HttpError(400, 'mode must be done or stuck.');
   }
-  const { session, text: draft } = loaded;
   if (mode === 'done' && session.rounds >= 3) {
     throw new HttpError(400, 'Three questions is the limit. Move on.');
   }
@@ -789,14 +806,19 @@ async function handleQuestion(req, res) {
   for (let attempt = 0; attempt < 2; attempt++) {
     const reply = await callModel(SYSTEM_A, userMessage);
     if (quoteOk(reply, draft)) {
+      const fresh = await loadOpenSession();
+      if (!fresh || fresh.session.file !== session.file) {
+        throw new HttpError(409, STALE_SESSION_MESSAGE);
+      }
       const q = reply.trim();
-      session.questions.push(q);
-      if (!stuck) session.rounds += 1;
-      await writeSession(session);
+      const current = fresh.session;
+      current.questions.push(q);
+      if (!stuck) current.rounds += 1;
+      await writeSession(current);
       sendJson(res, 200, {
         q,
-        questions: session.questions.slice(),
-        rounds: session.rounds,
+        questions: current.questions.slice(),
+        rounds: current.rounds,
       });
       return;
     }
@@ -813,6 +835,7 @@ async function handleCompare(req, res) {
   if (!loaded) {
     throw new HttpError(400, 'There is no open draft. Start one first.');
   }
+  requireSessionName(loaded.session, body.name);
   if (typeof body.short !== 'string') {
     throw new HttpError(400, 'Send the short version.');
   }
@@ -842,6 +865,7 @@ async function handleSave(req, res) {
     throw new HttpError(400, 'There is no open draft. Start one first.');
   }
   const { session, text, path: draftPath } = loaded;
+  requireSessionName(session, body.name);
   const { title, who, useful } = body;
 
   if (!isNonEmptyString(title)) {

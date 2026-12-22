@@ -311,6 +311,24 @@ async function getJson(port, urlPath) {
   return { status: res.status, text, json };
 }
 
+function waitFor(predicate, timeoutMs = 1000) {
+  const started = Date.now();
+  return new Promise((resolve, reject) => {
+    const tick = () => {
+      if (predicate()) {
+        resolve();
+        return;
+      }
+      if (Date.now() - started > timeoutMs) {
+        reject(new Error('Timed out waiting for condition.'));
+        return;
+      }
+      setTimeout(tick, 5);
+    };
+    tick();
+  });
+}
+
 function rawRequest(port, pathName, headers = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request(
@@ -401,8 +419,15 @@ describe('routes', () => {
         const status = reply.status || 200;
         const contentType = reply.contentType || 'application/json';
         const body = reply.body === undefined ? '' : reply.body;
-        res.writeHead(status, { 'content-type': contentType });
-        res.end(body);
+        const send = () => {
+          res.writeHead(status, { 'content-type': contentType });
+          res.end(body);
+        };
+        if (reply.gate && typeof reply.gate.then === 'function') {
+          reply.gate.then(send, send);
+        } else {
+          send();
+        }
       });
     });
     await new Promise((resolve) => stub.listen(0, '127.0.0.1', resolve));
@@ -433,7 +458,10 @@ describe('routes', () => {
   });
 
   test('/api/draft before /api/start returns 400', async () => {
-    const res = await post('/api/draft', { text: 'no draft yet' });
+    const res = await post('/api/draft', {
+      name: 'no-draft.md',
+      text: 'no draft yet',
+    });
     assert.strictEqual(res.status, 400);
     assert.strictEqual(res.json.error, 'There is no open draft. Start one first.');
   });
@@ -500,14 +528,6 @@ describe('routes', () => {
     const b = await post('/api/start', { first });
     assert.strictEqual(a.status, 200);
     assert.strictEqual(b.status, 200);
-    assert.deepStrictEqual(b.json, {
-      text: `${first}\n`,
-      firstLine: first,
-      screen: 2,
-      remember: '',
-      questions: [],
-      rounds: 0,
-    });
 
     const draftsDir = path.join(home, 'drafts');
     const files = fs.readdirSync(draftsDir);
@@ -515,6 +535,15 @@ describe('routes', () => {
       name.endsWith('-repeated-first-line-2.md')
     );
     assert.ok(second, `expected a -2 file, got ${files.join(', ')}`);
+    assert.deepStrictEqual(b.json, {
+      name: second,
+      text: `${first}\n`,
+      firstLine: first,
+      screen: 2,
+      remember: '',
+      questions: [],
+      rounds: 0,
+    });
     assert.strictEqual(
       fs.readFileSync(path.join(draftsDir, second), 'utf8'),
       `${first}\n`
@@ -527,6 +556,7 @@ describe('routes', () => {
     await startDraft(first);
     const res = await get('/api/session');
     assert.strictEqual(res.status, 200);
+    assert.ok(res.json.open.name.endsWith('.md'));
     assert.strictEqual(res.json.open.text, `${first}\n`);
     assert.strictEqual(res.json.open.firstLine, first);
     assert.strictEqual(res.json.open.screen, 2);
@@ -543,19 +573,24 @@ describe('routes', () => {
   });
 
   test('/api/state updates screen and remember and validates input', async () => {
-    await startDraft('State check.\nSecond line.');
-    let res = await post('/api/state', { screen: 4, remember: 'the storm' });
+    const started = await startDraft('State check.\nSecond line.');
+    const name = started.json.name;
+    let res = await post('/api/state', {
+      name,
+      screen: 4,
+      remember: 'the storm',
+    });
     assert.strictEqual(res.status, 200);
     assert.deepStrictEqual(res.json, { ok: true });
     let session = await get('/api/session');
     assert.strictEqual(session.json.open.screen, 4);
     assert.strictEqual(session.json.open.remember, 'the storm');
 
-    res = await post('/api/state', { screen: 1 });
+    res = await post('/api/state', { name, screen: 1 });
     assert.strictEqual(res.status, 400);
-    res = await post('/api/state', { screen: 6 });
+    res = await post('/api/state', { name, screen: 6 });
     assert.strictEqual(res.status, 400);
-    res = await post('/api/state', { remember: 42 });
+    res = await post('/api/state', { name, remember: 42 });
     assert.strictEqual(res.status, 400);
     session = await get('/api/session');
     assert.strictEqual(session.json.open.screen, 4);
@@ -564,8 +599,8 @@ describe('routes', () => {
 
   test('/api/open rejects ../ledger.md and opens a real draft', async () => {
     const first = 'Open me draft.';
-    await startDraft(first);
-    await post('/api/aside', {});
+    const started = await startDraft(first);
+    await post('/api/aside', { name: started.json.name });
     const name = draftFiles().find((n) => n.endsWith('-open-me-draft.md'));
     assert.ok(name, `draft file not found: ${draftFiles().join(', ')}`);
     assert.ok(fs.existsSync(path.join(home, 'drafts', name)));
@@ -579,6 +614,7 @@ describe('routes', () => {
     const ok = await post('/api/open', { name });
     assert.strictEqual(ok.status, 200);
     assert.deepStrictEqual(ok.json, {
+      name,
       text: `${first}\n`,
       firstLine: first,
       screen: 3,
@@ -592,28 +628,35 @@ describe('routes', () => {
   });
 
   test('/api/question retries once: bad then good gives 200 and 2 calls', async () => {
-    await startDraft('The old bridge fell after the storm.');
+    const started = await startDraft('The old bridge fell after the storm.');
+    const name = started.json.name;
     const good = 'Did the draft say "The old bridge fell"?';
     setStub((raw, n) =>
       n === 1 ? jsonReply('Did it happen?') : jsonReply(good)
     );
-    const res = await post('/api/question', { mode: 'done' });
+    const res = await post('/api/question', { name, mode: 'done' });
     assert.strictEqual(res.status, 200);
     assert.deepStrictEqual(res.json, { q: good, questions: [good], rounds: 0 });
     assert.strictEqual(stubCalls, 2);
   });
 
   test('/api/question requires a valid mode', async () => {
-    await startDraft('Mode check.');
-    const res = await post('/api/question', { previous: [] });
+    const started = await startDraft('Mode check.');
+    const res = await post('/api/question', {
+      name: started.json.name,
+      previous: [],
+    });
     assert.strictEqual(res.status, 400);
     assert.strictEqual(typeof res.json.error, 'string');
   });
 
   test('/api/question rejects two bad replies with 502 and 2 calls', async () => {
-    await startDraft('The old bridge fell after the storm.');
+    const started = await startDraft('The old bridge fell after the storm.');
     setStub(() => jsonReply('Did it happen?'));
-    const res = await post('/api/question', { mode: 'done' });
+    const res = await post('/api/question', {
+      name: started.json.name,
+      mode: 'done',
+    });
     assert.strictEqual(res.status, 502);
     assert.strictEqual(res.json.error, 'The coach reply was rejected. Try again.');
     assert.strictEqual(stubCalls, 2);
@@ -622,13 +665,14 @@ describe('routes', () => {
   });
 
   test('upstream 429 and 529 give 503 with the busy message', async () => {
-    await startDraft('The old bridge fell after the storm.');
+    const started = await startDraft('The old bridge fell after the storm.');
+    const name = started.json.name;
     for (const status of [429, 529]) {
       setStub(() => ({
         status,
         body: JSON.stringify({ error: { message: 'busy' } }),
       }));
-      const res = await post('/api/question', { mode: 'done' });
+      const res = await post('/api/question', { name, mode: 'done' });
       assert.strictEqual(res.status, 503, String(status));
       assert.strictEqual(
         res.json.error,
@@ -638,21 +682,27 @@ describe('routes', () => {
   });
 
   test('a non-JSON upstream body gives 502', async () => {
-    await startDraft('The old bridge fell after the storm.');
+    const started = await startDraft('The old bridge fell after the storm.');
     setStub(() => ({
       status: 200,
       contentType: 'text/plain',
       body: 'not json at all',
     }));
-    const res = await post('/api/question', { mode: 'done' });
+    const res = await post('/api/question', {
+      name: started.json.name,
+      mode: 'done',
+    });
     assert.strictEqual(res.status, 502);
     assert.strictEqual(typeof res.json.error, 'string');
   });
 
   test('upstream JSON with empty content gives 502', async () => {
-    await startDraft('The old bridge fell after the storm.');
+    const started = await startDraft('The old bridge fell after the storm.');
     setStub(() => ({ status: 200, body: JSON.stringify({ content: [] }) }));
-    const res = await post('/api/question', { mode: 'done' });
+    const res = await post('/api/question', {
+      name: started.json.name,
+      mode: 'done',
+    });
     assert.strictEqual(res.status, 502);
     assert.strictEqual(typeof res.json.error, 'string');
   });
@@ -660,7 +710,7 @@ describe('routes', () => {
   test('a thinking block before the text block works and the request uses the new shape', async () => {
     const draftText =
       'The old bridge fell after the storm.\nWe walked across the creek at dawn.';
-    await startDraft(draftText);
+    const started = await startDraft(draftText);
     const good = 'Did the draft say "The old bridge fell"?';
     setStub(() => ({
       status: 200,
@@ -672,7 +722,10 @@ describe('routes', () => {
         stop_reason: 'end_turn',
       }),
     }));
-    const res = await post('/api/question', { mode: 'done' });
+    const res = await post('/api/question', {
+      name: started.json.name,
+      mode: 'done',
+    });
     assert.strictEqual(res.status, 200);
     assert.deepStrictEqual(res.json, { q: good, questions: [good], rounds: 1 });
     assert.strictEqual(stubCalls, 1);
@@ -688,7 +741,7 @@ describe('routes', () => {
   });
 
   test('a refusal stop_reason gives 502 with the refusal message', async () => {
-    await startDraft('The old bridge fell after the storm.');
+    const started = await startDraft('The old bridge fell after the storm.');
     setStub(() => ({
       status: 200,
       body: JSON.stringify({
@@ -696,7 +749,10 @@ describe('routes', () => {
         stop_reason: 'refusal',
       }),
     }));
-    const res = await post('/api/question', { mode: 'done' });
+    const res = await post('/api/question', {
+      name: started.json.name,
+      mode: 'done',
+    });
     assert.strictEqual(res.status, 502);
     assert.strictEqual(
       res.json.error,
@@ -706,10 +762,13 @@ describe('routes', () => {
   });
 
   test('a hanging upstream gives 504 within 2 seconds', async () => {
-    await startDraft('The old bridge fell after the storm.');
+    const startedDraft = await startDraft('The old bridge fell after the storm.');
     setStub(() => ({ hang: true }));
     const started = Date.now();
-    const res = await post('/api/question', { mode: 'done' });
+    const res = await post('/api/question', {
+      name: startedDraft.json.name,
+      mode: 'done',
+    });
     const elapsed = Date.now() - started;
     assert.strictEqual(res.status, 504);
     assert.strictEqual(
@@ -720,25 +779,27 @@ describe('routes', () => {
   });
 
   test('a 150 KB draft passes /api/draft and /api/question', async () => {
-    await startDraft('A short first line.');
+    const started = await startDraft('A short first line.');
+    const name = started.json.name;
     const prefix = 'The old bridge fell after the storm. ';
     const big = prefix + 'a'.repeat(150 * 1024 - prefix.length);
     assert.strictEqual(big.length, 150 * 1024);
 
-    const draftRes = await post('/api/draft', { text: big });
+    const draftRes = await post('/api/draft', { name, text: big });
     assert.strictEqual(draftRes.status, 200);
 
     const good = 'Did the draft say "The old bridge fell"?';
     setStub(() => jsonReply(good));
-    const qRes = await post('/api/question', { mode: 'done' });
+    const qRes = await post('/api/question', { name, mode: 'done' });
     assert.strictEqual(qRes.status, 200);
     assert.strictEqual(qRes.json.q, good);
     assert.deepStrictEqual(qRes.json.questions, [good]);
   });
 
   test('a 210 KB body gets 413', async () => {
+    const started = await startDraft('Small draft for the huge body check.');
     const huge = 'a'.repeat(210 * 1024);
-    const res = await post('/api/draft', { text: huge });
+    const res = await post('/api/draft', { name: started.json.name, text: huge });
     assert.strictEqual(res.status, 413);
     assert.strictEqual(typeof res.json.error, 'string');
   });
@@ -746,22 +807,23 @@ describe('routes', () => {
   test('/api/compare handles OK, blank short, banned and unquoted replies', async () => {
     const draftText =
       'The old bridge fell after the storm.\nWe walked across the creek at dawn.';
-    await startDraft(draftText);
+    const started = await startDraft(draftText);
+    const name = started.json.name;
 
     setStub(() => jsonReply('OK'));
-    let res = await post('/api/compare', { short: 'A bridge fell.' });
+    let res = await post('/api/compare', { name, short: 'A bridge fell.' });
     assert.strictEqual(res.status, 200);
     assert.deepStrictEqual(res.json, { note: '' });
     assert.strictEqual(stubCalls, 1);
 
     setStub(() => jsonReply('OK'));
-    res = await post('/api/compare', { short: '   ' });
+    res = await post('/api/compare', { name, short: '   ' });
     assert.strictEqual(res.status, 200);
     assert.deepStrictEqual(res.json, { note: '' });
     assert.strictEqual(stubCalls, 0);
 
     setStub(() => jsonReply('The short version says you walked home.'));
-    res = await post('/api/compare', { short: 'A bridge fell.' });
+    res = await post('/api/compare', { name, short: 'A bridge fell.' });
     assert.strictEqual(res.status, 200);
     assert.deepStrictEqual(res.json, { note: '' });
     assert.strictEqual(stubCalls, 1);
@@ -769,14 +831,14 @@ describe('routes', () => {
     setStub(() =>
       jsonReply('You could say "The old bridge fell" in the short version.')
     );
-    res = await post('/api/compare', { short: 'A bridge fell.' });
+    res = await post('/api/compare', { name, short: 'A bridge fell.' });
     assert.strictEqual(res.status, 200);
     assert.deepStrictEqual(res.json, { note: '' });
 
     const contradiction =
       'You wrote "The old bridge fell" there but "walked across" here.';
     setStub(() => jsonReply(contradiction));
-    res = await post('/api/compare', { short: 'A bridge fell.' });
+    res = await post('/api/compare', { name, short: 'A bridge fell.' });
     assert.strictEqual(res.status, 200);
     assert.deepStrictEqual(res.json, { note: contradiction });
   });
@@ -784,12 +846,13 @@ describe('routes', () => {
   test('the remember text and questions asked reach the model', async () => {
     const draftText =
       'The old bridge fell after the storm.\nWe walked across the creek at dawn.';
-    await startDraft(draftText);
-    await post('/api/state', { remember: 'the storm' });
+    const started = await startDraft(draftText);
+    const name = started.json.name;
+    await post('/api/state', { name, remember: 'the storm' });
     const good = 'Did the draft say "The old bridge fell"?';
     setStub(() => jsonReply(good));
 
-    let res = await post('/api/question', { mode: 'done' });
+    let res = await post('/api/question', { name, mode: 'done' });
     assert.strictEqual(res.status, 200);
     let sent = lastRequestBody();
     assert.ok(
@@ -799,7 +862,7 @@ describe('routes', () => {
     );
     assert.ok(!sent.messages[0].content.includes('Questions already asked'));
 
-    res = await post('/api/question', { mode: 'done' });
+    res = await post('/api/question', { name, mode: 'done' });
     assert.strictEqual(res.status, 200);
     sent = lastRequestBody();
     assert.ok(
@@ -813,9 +876,12 @@ describe('routes', () => {
 
   test('stuck and one-line questions leave rounds at 0', async () => {
     const oneLineGood = 'Did you write "One line only"?';
-    await startDraft('One line only.');
+    const oneLine = await startDraft('One line only.');
     setStub(() => jsonReply(oneLineGood));
-    let res = await post('/api/question', { mode: 'done' });
+    let res = await post('/api/question', {
+      name: oneLine.json.name,
+      mode: 'done',
+    });
     assert.strictEqual(res.status, 200);
     assert.deepStrictEqual(res.json, {
       q: oneLineGood,
@@ -831,10 +897,13 @@ describe('routes', () => {
 
     const draftText =
       'The old bridge fell after the storm.\nWe walked across the creek at dawn.';
-    await startDraft(draftText);
+    const twoLine = await startDraft(draftText);
     const good = 'Did the draft say "The old bridge fell"?';
     setStub(() => jsonReply(good));
-    res = await post('/api/question', { mode: 'stuck' });
+    res = await post('/api/question', {
+      name: twoLine.json.name,
+      mode: 'stuck',
+    });
     assert.strictEqual(res.status, 200);
     assert.deepStrictEqual(res.json, { q: good, questions: [good], rounds: 0 });
     sent = lastRequestBody();
@@ -848,35 +917,36 @@ describe('routes', () => {
   test('the fourth done question is refused', async () => {
     const draftText =
       'The old bridge fell after the storm.\nWe walked across the creek at dawn.';
-    await startDraft(draftText);
+    const started = await startDraft(draftText);
+    const name = started.json.name;
     const good = 'Did the draft say "The old bridge fell"?';
     setStub(() => jsonReply(good));
     for (let i = 1; i <= 3; i++) {
-      const res = await post('/api/question', { mode: 'done' });
+      const res = await post('/api/question', { name, mode: 'done' });
       assert.strictEqual(res.status, 200);
       assert.strictEqual(res.json.rounds, i);
       assert.strictEqual(res.json.questions.length, i);
     }
     assert.strictEqual(stubCalls, 3);
-    let res = await post('/api/question', { mode: 'done' });
+    let res = await post('/api/question', { name, mode: 'done' });
     assert.strictEqual(res.status, 400);
     assert.strictEqual(res.json.error, 'Three questions is the limit. Move on.');
     assert.strictEqual(stubCalls, 3);
 
-    res = await post('/api/question', { mode: 'stuck' });
+    res = await post('/api/question', { name, mode: 'stuck' });
     assert.strictEqual(res.status, 200);
     assert.strictEqual(res.json.rounds, 3);
   });
 
   test('/api/aside keeps the draft file and removes the session', async () => {
     const first = 'Keep this draft.';
-    await startDraft(first);
+    const started = await startDraft(first);
     const name = draftFiles().find((n) => n.endsWith('-keep-this-draft.md'));
     assert.ok(name);
     const full = path.join(home, 'drafts', name);
     assert.strictEqual(fs.readFileSync(full, 'utf8'), `${first}\n`);
 
-    const res = await post('/api/aside', {});
+    const res = await post('/api/aside', { name: started.json.name });
     assert.strictEqual(res.status, 200);
     assert.ok(fs.existsSync(full));
     assert.strictEqual(fs.readFileSync(full, 'utf8'), `${first}\n`);
@@ -885,17 +955,97 @@ describe('routes', () => {
     assert.strictEqual(session.json.open, null);
   });
 
+  test('a draft save with a stale name gives 409 and leaves both files unchanged', async () => {
+    const a = await startDraft('Stale draft A.\nSecond line.');
+    const b = await startDraft('Stale draft B.\nSecond line.');
+    const nameA = a.json.name;
+    const nameB = b.json.name;
+    assert.notStrictEqual(nameA, nameB);
+    const pathA = path.join(home, 'drafts', nameA);
+    const pathB = path.join(home, 'drafts', nameB);
+    const beforeA = fs.readFileSync(pathA, 'utf8');
+    const beforeB = fs.readFileSync(pathB, 'utf8');
+
+    const res = await post('/api/draft', { name: nameA, text: 'overwrite' });
+    assert.strictEqual(res.status, 409);
+    assert.strictEqual(
+      res.json.error,
+      'Another draft is open now. Copy your text, then reload.'
+    );
+    assert.strictEqual(fs.readFileSync(pathA, 'utf8'), beforeA);
+    assert.strictEqual(fs.readFileSync(pathB, 'utf8'), beforeB);
+  });
+
+  test('/api/aside without a JSON content type gives 400', async () => {
+    const started = await startDraft('Aside content type check.');
+    const res = await fetch(`http://127.0.0.1:${port}/api/aside`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: JSON.stringify({ name: started.json.name }),
+    });
+    const text = await res.text();
+    responseBodies.push(text);
+    assert.strictEqual(res.status, 400);
+    assert.strictEqual(typeof JSON.parse(text).error, 'string');
+    const session = await get('/api/session');
+    assert.strictEqual(session.json.open.name, started.json.name);
+  });
+
+  test('a session switched while the stub is answering gives 409 and does not touch the new session', async () => {
+    const other = await startDraft('The other draft waits here.');
+    const nameOther = other.json.name;
+    const main = await startDraft('The old bridge fell after the storm.');
+    const nameMain = main.json.name;
+    const good = 'Did the draft say "The old bridge fell"?';
+
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    setStub(() => ({ ...jsonReply(good), gate }));
+
+    const questionPromise = post('/api/question', {
+      name: nameMain,
+      mode: 'done',
+    });
+    try {
+      await waitFor(() => stubRequests.length === 1);
+      const openRes = await post('/api/open', { name: nameOther });
+      assert.strictEqual(openRes.status, 200, openRes.text);
+    } finally {
+      release();
+    }
+
+    const res = await questionPromise;
+    assert.strictEqual(res.status, 409);
+    assert.strictEqual(
+      res.json.error,
+      'Another draft is open now. Copy your text, then reload.'
+    );
+
+    const session = await get('/api/session');
+    assert.strictEqual(session.json.open.name, nameOther);
+    assert.deepStrictEqual(session.json.open.questions, []);
+    assert.strictEqual(session.json.open.rounds, 0);
+    assert.strictEqual(
+      fs.readFileSync(path.join(home, 'drafts', nameOther), 'utf8'),
+      'The other draft waits here.\n'
+    );
+  });
+
   test('save returns the path and text and computes asked and first', async () => {
     const first =
       'The old bridge fell after the storm.\nWe walked across the creek at dawn.';
-    await startDraft(first, { nudged: true });
+    const started = await startDraft(first, { nudged: true });
+    const name = started.json.name;
     const good = 'Did the draft say "The old bridge fell"?';
     setStub(() => jsonReply(good));
-    let res = await post('/api/question', { mode: 'done' });
+    let res = await post('/api/question', { name, mode: 'done' });
     assert.strictEqual(res.status, 200);
     assert.strictEqual(res.json.questions.length, 1);
 
     res = await post('/api/save', {
+      name,
       title: 'Computed save',
       who: 'me',
       useful: [1, 3],
@@ -913,8 +1063,9 @@ describe('routes', () => {
   });
 
   test('two saves write the ledger header once', async () => {
-    await startDraft('Save one.');
+    const saveOne = await startDraft('Save one.');
     let res = await post('/api/save', {
+      name: saveOne.json.name,
       title: 'First save',
       who: 'me',
       useful: [],
@@ -924,8 +1075,9 @@ describe('routes', () => {
     assert.strictEqual(typeof res.json.text, 'string');
     assert.ok(!fs.existsSync(path.join(home, 'session.json')));
 
-    await startDraft('Save two.');
+    const saveTwo = await startDraft('Save two.');
     res = await post('/api/save', {
+      name: saveTwo.json.name,
       title: 'Second save',
       who: 'me',
       useful: [],
@@ -941,8 +1093,10 @@ describe('routes', () => {
   });
 
   test('useful out of range returns 400', async () => {
-    await startDraft('Useful range check.');
+    const started = await startDraft('Useful range check.');
+    const name = started.json.name;
     const high = await post('/api/save', {
+      name,
       title: 'Bad useful',
       who: 'me',
       useful: [3],
@@ -950,6 +1104,7 @@ describe('routes', () => {
     assert.strictEqual(high.status, 400);
     assert.strictEqual(typeof high.json.error, 'string');
     const zero = await post('/api/save', {
+      name,
       title: 'Bad useful',
       who: 'me',
       useful: [0],
@@ -992,7 +1147,9 @@ describe('session persistence', () => {
     const first = 'Restart me please.';
     let res = await postJson(port, '/api/start', { first });
     assert.strictEqual(res.status, 200, res.text);
+    const name = res.json.name;
     res = await postJson(port, '/api/state', {
+      name,
       screen: 4,
       remember: 'the storm',
     });
@@ -1008,6 +1165,7 @@ describe('session persistence', () => {
     res = await getJson(port, '/api/session');
     assert.strictEqual(res.status, 200, res.text);
     assert.deepStrictEqual(res.json.open, {
+      name,
       text: `${first}\n`,
       firstLine: first,
       screen: 4,
