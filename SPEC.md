@@ -131,3 +131,10 @@ Reply with one line in exactly this form:
 - Write the question in the same language and script as the draft. An English draft gets an English question. If that language has informal and formal "you", use the informal one, and do not assume the person's gender.
 - Nothing before or after that line.
 ```
+
+### v0.3 review fixes
+
+17. **Two tabs must not overwrite each other's draft.** The `open` object also has `name` (the draft's basename). `/api/draft`, `/api/state`, `/api/question`, `/api/compare`, `/api/save` and `/api/aside` require `name` in the body; if it is not the open session's `file`, answer 409 `Another draft is open now. Copy your text, then reload.` and write nothing. The page keeps `name` from `open` and sends it on all six. On a 409 the page keeps the text box content untouched and shows the message.
+18. After the model replies, `/api/question` re-reads the session; if its `file` changed or it is gone, answer 409 with the same message, otherwise add the question to the fresh session, so a `state` change made meanwhile is not lost.
+19. `/api/aside` reads its body with the same JSON check as the other routes.
+20. Tests for 17 to 19: a draft save with a stale `name` gives 409 and leaves both files unchanged; `/api/aside` without a JSON content type gives 400; a session switched while the stub is answering gives 409 and does not touch the new session.
